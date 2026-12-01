@@ -26,7 +26,10 @@ class PublishedNaatEditTests(unittest.TestCase):
         main.DB_PATH = self.original_db_path
         main.UPLOAD_DIR = self.original_upload_dir
         main.COVER_DIR = self.original_cover_dir
-        self.temp_dir.cleanup()
+        try:
+            self.temp_dir.cleanup()
+        except Exception:
+            pass
 
     def create_naat(self, title="Test Naat"):
         return main.create_naat(

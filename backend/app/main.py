@@ -19,7 +19,7 @@ from fastapi import (
     FastAPI, HTTPException, Request, Response, Depends,
     UploadFile, File, Form,
 )
-from fastapi.responses import JSONResponse, FileResponse
+from fastapi.responses import JSONResponse, FileResponse, StreamingResponse
 from fastapi.security import HTTPBearer
 from pydantic import BaseModel, Field
 from app.transliteration import transliterate_urdu
@@ -374,6 +374,17 @@ def initialize_db():
             ON naat_revisions(source_id)
         """)
 
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS content_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                entity_type TEXT NOT NULL CHECK(entity_type IN ('naat', 'dua', 'collection')),
+                entity_id TEXT NOT NULL,
+                action TEXT NOT NULL CHECK(action IN ('published', 'updated', 'unpublished', 'deleted')),
+                timestamp TEXT NOT NULL
+            )
+        """)
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_content_events_id ON content_events(id)")
+
 
 
 def call_kannada_service(source_text: str) -> str:
@@ -557,6 +568,81 @@ app = FastAPI(
 )
 
 
+class EventBroadcaster:
+    """
+    In-memory SSE broadcaster for single-instance deployment.
+    For multi-worker or distributed deployments, a shared message bus (e.g. Redis Pub/Sub)
+    would replace this class without changing the public SSE endpoint contract.
+    """
+    def __init__(self):
+        self.subscribers: set[asyncio.Queue] = set()
+
+    def subscribe(self) -> asyncio.Queue:
+        q = asyncio.Queue(maxsize=100)
+        self.subscribers.add(q)
+        return q
+
+    def unsubscribe(self, q: asyncio.Queue):
+        self.subscribers.discard(q)
+
+    def publish(self, event: dict):
+        for q in list(self.subscribers):
+            try:
+                q.put_nowait(event)
+            except asyncio.QueueFull:
+                pass
+
+
+broadcaster = EventBroadcaster()
+
+
+def log_content_event(conn, entity_type: str, entity_id: str, action: str) -> dict:
+    now = datetime.now(timezone.utc).isoformat()
+    cursor = conn.cursor()
+    cursor.execute(
+        """
+        INSERT INTO content_events (entity_type, entity_id, action, timestamp)
+        VALUES (?, ?, ?, ?)
+        """,
+        (entity_type, entity_id, action, now),
+    )
+    event_id = cursor.lastrowid
+    return {
+        "id": event_id,
+        "entity_type": entity_type,
+        "entity_id": entity_id,
+        "action": action,
+        "timestamp": now,
+    }
+
+
+def _is_dua_published(conn, dua_id: str) -> bool:
+    row = conn.execute("SELECT 1 FROM duas WHERE id = ? AND status = 'published'", (dua_id,)).fetchone()
+    return row is not None
+
+
+def _is_naat_published(conn, naat_id: str) -> bool:
+    row = conn.execute(
+        f"""
+        SELECT 1 FROM naats AS n
+        WHERE n.id = ? AND {_published_naat_filter()}
+        """,
+        (naat_id,),
+    ).fetchone()
+    return row is not None
+
+
+def _collection_has_published_naats(conn, collection_id: str) -> bool:
+    row = conn.execute(
+        f"""
+        SELECT 1 FROM naats AS n
+        WHERE n.collection_id = ? AND {_published_naat_filter()}
+        """,
+        (collection_id,),
+    ).fetchone()
+    return row is not None
+
+
 
 
 class TransliterationRequest(BaseModel):
@@ -681,6 +767,7 @@ def create_dua(data: DuaRequest, admin=Depends(current_admin)):
     item = _dua_payload(data)
     now = datetime.now(timezone.utc).isoformat()
     dua_id = str(uuid.uuid4())
+    event = None
     with connect_db() as conn:
         conn.execute("""INSERT INTO duas
             (id, title, arabic_text, urdu_translation, roman_urdu, english_translation,
@@ -688,7 +775,11 @@ def create_dua(data: DuaRequest, admin=Depends(current_admin)):
             VALUES (:id, :title, :arabic_text, :urdu_translation, :roman_urdu,
              :english_translation, :category, :source_reference, :status, :created_at, :updated_at)""",
             {**item, "id": dua_id, "created_at": now, "updated_at": now})
+        if item["status"] == "published":
+            event = log_content_event(conn, "dua", dua_id, "published")
         row = conn.execute("SELECT * FROM duas WHERE id = ?", (dua_id,)).fetchone()
+    if event:
+        broadcaster.publish(event)
     return dict(row)
 
 
@@ -718,44 +809,70 @@ def get_dua(dua_id: str, admin=Depends(current_admin)):
 @app.put("/api/v1/duas/{dua_id}")
 def update_dua(dua_id: str, data: DuaRequest, admin=Depends(current_admin)):
     item = _dua_payload(data); now = datetime.now(timezone.utc).isoformat()
+    event = None
     with connect_db() as conn:
+        was_published = _is_dua_published(conn, dua_id)
         changed = conn.execute("""UPDATE duas SET title=:title, arabic_text=:arabic_text,
             urdu_translation=:urdu_translation, roman_urdu=:roman_urdu,
             english_translation=:english_translation, category=:category,
-            source_reference=:source_reference, updated_at=:updated_at
+            source_reference=:source_reference, status=:status, updated_at=:updated_at
             WHERE id=:id""", {**item, "id": dua_id, "updated_at": now}).rowcount
         if not changed:
             raise HTTPException(status_code=404, detail="Dua not found.")
+        is_now_published = item["status"] == "published"
+        if is_now_published:
+            event_action = "published" if not was_published else "updated"
+            event = log_content_event(conn, "dua", dua_id, event_action)
+        elif was_published and not is_now_published:
+            event = log_content_event(conn, "dua", dua_id, "unpublished")
         row = conn.execute("SELECT * FROM duas WHERE id = ?", (dua_id,)).fetchone()
+    if event:
+        broadcaster.publish(event)
     return dict(row)
 
 
 @app.post("/api/v1/duas/{dua_id}/publish")
 def publish_dua(dua_id: str, admin=Depends(current_admin)):
+    event = None
     with connect_db() as conn:
         changed = conn.execute("UPDATE duas SET status='published', updated_at=? WHERE id=?",
             (datetime.now(timezone.utc).isoformat(), dua_id)).rowcount
-    if not changed:
-        raise HTTPException(status_code=404, detail="Dua not found.")
+        if not changed:
+            raise HTTPException(status_code=404, detail="Dua not found.")
+        event = log_content_event(conn, "dua", dua_id, "published")
+    if event:
+        broadcaster.publish(event)
     return {"id": dua_id, "status": "published"}
 
 
 @app.post("/api/v1/duas/{dua_id}/unpublish")
 def unpublish_dua(dua_id: str, admin=Depends(current_admin)):
+    event = None
     with connect_db() as conn:
+        was_published = _is_dua_published(conn, dua_id)
         changed = conn.execute("UPDATE duas SET status='draft', updated_at=? WHERE id=?",
             (datetime.now(timezone.utc).isoformat(), dua_id)).rowcount
-    if not changed:
-        raise HTTPException(status_code=404, detail="Dua not found.")
+        if not changed:
+            raise HTTPException(status_code=404, detail="Dua not found.")
+        if was_published:
+            event = log_content_event(conn, "dua", dua_id, "unpublished")
+    if event:
+        broadcaster.publish(event)
     return {"id": dua_id, "status": "draft"}
 
 
 @app.delete("/api/v1/duas/{dua_id}")
 def delete_dua(dua_id: str, admin=Depends(current_admin)):
+    event = None
     with connect_db() as conn:
+        was_published = _is_dua_published(conn, dua_id)
         changed = conn.execute("DELETE FROM duas WHERE id=?", (dua_id,)).rowcount
-    if not changed:
-        raise HTTPException(status_code=404, detail="Dua not found.")
+        if not changed:
+            raise HTTPException(status_code=404, detail="Dua not found.")
+        if was_published:
+            event = log_content_event(conn, "dua", dua_id, "deleted")
+    if event:
+        broadcaster.publish(event)
     return {"deleted": True, "id": dua_id}
 
 
@@ -783,6 +900,74 @@ def public_get_dua(dua_id: str):
     if not row:
         raise HTTPException(status_code=404, detail="Dua not found.")
     return dict(row)
+
+
+@app.get("/api/v1/public/events")
+def public_get_events(since_id: int = 0):
+    with connect_db() as conn:
+        rows = conn.execute(
+            """
+            SELECT id, entity_type, entity_id, action, timestamp
+            FROM content_events
+            WHERE id > ?
+            ORDER BY id ASC
+            """,
+            (since_id,),
+        ).fetchall()
+    return {"events": [dict(row) for row in rows]}
+
+
+@app.get("/api/v1/public/events/stream")
+async def public_events_stream(request: Request, since_id: int = 0):
+    last_event_id_header = request.headers.get("Last-Event-ID")
+    if last_event_id_header and last_event_id_header.isdigit():
+        since_id = int(last_event_id_header)
+
+    async def event_generator():
+        # 1. Catch-up replay of missed events from SQLite event log
+        with connect_db() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, entity_type, entity_id, action, timestamp
+                FROM content_events
+                WHERE id > ?
+                ORDER BY id ASC
+                """,
+                (since_id,),
+            ).fetchall()
+            missed_events = [dict(row) for row in rows]
+
+        max_sent_id = since_id
+        for ev in missed_events:
+            max_sent_id = max(max_sent_id, ev["id"])
+            yield f"id: {ev['id']}\nevent: message\ndata: {json.dumps(ev)}\n\n"
+
+        # 2. Seamless transition to live broadcaster stream
+        q = broadcaster.subscribe()
+        try:
+            while True:
+                if await request.is_disconnected():
+                    break
+
+                try:
+                    ev = await asyncio.wait_for(q.get(), timeout=15.0)
+                    if ev["id"] > max_sent_id:
+                        max_sent_id = ev["id"]
+                        yield f"id: {ev['id']}\nevent: message\ndata: {json.dumps(ev)}\n\n"
+                except asyncio.TimeoutError:
+                    yield ": heartbeat\n\n"
+        finally:
+            broadcaster.unsubscribe(q)
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @app.delete("/api/v1/collections/{collection_id}")
@@ -856,6 +1041,7 @@ def update_collection(
         raise HTTPException(status_code=422, detail="Collection title is required.")
 
     now = datetime.now(timezone.utc).isoformat()
+    event = None
 
     with connect_db() as conn:
         existing = conn.execute(
@@ -881,10 +1067,16 @@ def update_collection(
             ),
         )
 
+        if _collection_has_published_naats(conn, collection_id):
+            event = log_content_event(conn, "collection", collection_id, "updated")
+
         row = conn.execute(
             "SELECT * FROM naat_collections WHERE id = ?",
             (collection_id,),
         ).fetchone()
+
+    if event:
+        broadcaster.publish(event)
 
     return dict(row)
 
@@ -957,6 +1149,7 @@ async def upload_collection_cover(
     destination.write_bytes(content)
 
     now = datetime.now(timezone.utc).isoformat()
+    event = None
 
     try:
         with connect_db() as conn:
@@ -968,9 +1161,14 @@ async def upload_collection_cover(
                 """,
                 (filename, now, collection_id),
             )
+            if _collection_has_published_naats(conn, collection_id):
+                event = log_content_event(conn, "collection", collection_id, "updated")
     except Exception:
         destination.unlink(missing_ok=True)
         raise
+
+    if event:
+        broadcaster.publish(event)
 
     old_cover = collection["cover_image"]
     if old_cover and Path(old_cover).name == old_cover and old_cover != filename:
@@ -1627,9 +1825,16 @@ def update_naat_source(
             (now, naat_id),
         )
 
+        event = None
+        if _is_naat_published(conn, naat_id):
+            event = log_content_event(conn, "naat", naat_id, "updated")
+
         row = conn.execute(
             "SELECT * FROM naat_sources WHERE id = ?", (source_id,)
         ).fetchone()
+
+    if event:
+        broadcaster.publish(event)
 
     return dict(row)
 
@@ -1641,10 +1846,11 @@ def publish_naat_source(
     admin=Depends(current_admin),
 ):
     now = datetime.now(timezone.utc).isoformat()
+    events = []
 
     with connect_db() as conn:
         naat = conn.execute(
-            "SELECT id FROM naats WHERE id = ?", (naat_id,)
+            "SELECT id, collection_id FROM naats WHERE id = ?", (naat_id,)
         ).fetchone()
         if not naat:
             raise HTTPException(status_code=404, detail="Naat not found")
@@ -1682,10 +1888,17 @@ def publish_naat_source(
             (now, naat_id),
         )
 
+        events.append(log_content_event(conn, "naat", naat_id, "published"))
+        if naat["collection_id"]:
+            events.append(log_content_event(conn, "collection", naat["collection_id"], "updated"))
+
         published = conn.execute(
             "SELECT * FROM naat_sources WHERE id = ?",
             (source_id,),
         ).fetchone()
+
+    for e in events:
+        broadcaster.publish(e)
 
     return {
         "naat_id": naat_id,
@@ -1701,20 +1914,24 @@ def assign_naat_collection(
     admin=Depends(current_admin),
 ):
     now = datetime.now(timezone.utc).isoformat()
+    events = []
 
     with connect_db() as conn:
         naat = conn.execute(
-            "SELECT id FROM naats WHERE id = ?",
+            "SELECT id, collection_id FROM naats WHERE id = ?",
             (naat_id,),
         ).fetchone()
 
         if not naat:
             raise HTTPException(status_code=404, detail="Naat not found")
 
-        if data.collection_id is not None:
+        old_col_id = naat["collection_id"]
+        new_col_id = data.collection_id
+
+        if new_col_id is not None:
             collection = conn.execute(
                 "SELECT id FROM naat_collections WHERE id = ?",
-                (data.collection_id,),
+                (new_col_id,),
             ).fetchone()
 
             if not collection:
@@ -1726,8 +1943,18 @@ def assign_naat_collection(
             SET collection_id = ?, updated_at = ?
             WHERE id = ?
             """,
-            (data.collection_id, now, naat_id),
+            (new_col_id, now, naat_id),
         )
+
+        if _is_naat_published(conn, naat_id):
+            events.append(log_content_event(conn, "naat", naat_id, "updated"))
+            if old_col_id:
+                events.append(log_content_event(conn, "collection", old_col_id, "updated"))
+            if new_col_id:
+                events.append(log_content_event(conn, "collection", new_col_id, "updated"))
+
+    for e in events:
+        broadcaster.publish(e)
 
     return {
         "naat_id": naat_id,
@@ -1830,18 +2057,27 @@ def update_naat(naat_id: str, data: NaatUpdateRequest, admin=Depends(current_adm
              data.source_language, data.original_text, data.source_format,
              now, naat_id),
         )
+        event = None
+        if _is_naat_published(conn, naat_id):
+            event = log_content_event(conn, "naat", naat_id, "updated")
         row = conn.execute("SELECT * FROM naats WHERE id = ?", (naat_id,)).fetchone()
+    if event:
+        broadcaster.publish(event)
     return dict(row)
 
 
 @app.delete("/api/v1/naats/{naat_id}")
 def delete_naat(naat_id: str, admin=Depends(current_admin)):
+    events = []
     with connect_db() as conn:
+        was_published = _is_naat_published(conn, naat_id)
         naat = conn.execute(
-            "SELECT id, title FROM naats WHERE id = ?", (naat_id,)
+            "SELECT id, title, collection_id FROM naats WHERE id = ?", (naat_id,)
         ).fetchone()
         if not naat:
             raise HTTPException(status_code=404, detail="Naat not found")
+
+        col_id = naat["collection_id"]
 
         # Explicitly remove only this naat and its dependent lyric history.
         conn.execute("DELETE FROM naat_revisions WHERE naat_id = ?", (naat_id,))
@@ -1850,6 +2086,14 @@ def delete_naat(naat_id: str, admin=Depends(current_admin)):
         conn.execute("DELETE FROM naat_sources WHERE naat_id = ?", (naat_id,))
         conn.execute("DELETE FROM naats WHERE id = ?", (naat_id,))
 
+        if was_published:
+            events.append(log_content_event(conn, "naat", naat_id, "deleted"))
+            if col_id:
+                events.append(log_content_event(conn, "collection", col_id, "updated"))
+
+    for e in events:
+        broadcaster.publish(e)
+
     return {"deleted": True, "id": naat_id, "title": naat["title"]}
 
 
@@ -1857,6 +2101,7 @@ def delete_naat(naat_id: str, admin=Depends(current_admin)):
 def save_naat_version(naat_id: str, data: NaatVersionRequest, admin=Depends(current_admin)):
     now = datetime.now(timezone.utc).isoformat()
     version_id = str(uuid.uuid4())
+    event = None
     with connect_db() as conn:
         naat = conn.execute("SELECT status FROM naats WHERE id = ?", (naat_id,)).fetchone()
         if not naat:
@@ -1927,7 +2172,11 @@ def save_naat_version(naat_id: str, data: NaatVersionRequest, admin=Depends(curr
                WHERE id = ?""",
             (naat_id, naat_id, now, naat_id),
         )
+        if _is_naat_published(conn, naat_id):
+            event = log_content_event(conn, "naat", naat_id, "updated")
         row = conn.execute("SELECT * FROM naat_versions WHERE id=?", (version_id,)).fetchone()
+    if event:
+        broadcaster.publish(event)
     return dict(row)
 
 
@@ -1966,10 +2215,11 @@ def publish_naat_version(
     admin=Depends(current_admin),
 ):
     now = datetime.now(timezone.utc).isoformat()
+    events = []
 
     with connect_db() as conn:
         naat = conn.execute(
-            "SELECT id FROM naats WHERE id = ?", (naat_id,)
+            "SELECT id, collection_id FROM naats WHERE id = ?", (naat_id,)
         ).fetchone()
         if not naat:
             raise HTTPException(status_code=404, detail="Naat not found")
@@ -2007,10 +2257,17 @@ def publish_naat_version(
             (now, naat_id),
         )
 
+        events.append(log_content_event(conn, "naat", naat_id, "published"))
+        if naat["collection_id"]:
+            events.append(log_content_event(conn, "collection", naat["collection_id"], "updated"))
+
         published = conn.execute(
             "SELECT * FROM naat_versions WHERE id = ?",
             (version_id,),
         ).fetchone()
+
+    for e in events:
+        broadcaster.publish(e)
 
     return {
         "naat_id": naat_id,
@@ -2022,6 +2279,7 @@ def publish_naat_version(
 @app.post("/api/v1/naats/{naat_id}/publish")
 def publish_naat(naat_id: str, admin=Depends(current_admin)):
     now = datetime.now(timezone.utc).isoformat()
+    events = []
     with connect_db() as conn:
         naat = conn.execute("SELECT * FROM naats WHERE id=?", (naat_id,)).fetchone()
         if not naat:
@@ -2045,6 +2303,13 @@ def publish_naat(naat_id: str, admin=Depends(current_admin)):
             "UPDATE naat_versions SET status='published', updated_at=? WHERE naat_id=?",
             (now, naat_id),
         )
+        events.append(log_content_event(conn, "naat", naat_id, "published"))
+        if naat["collection_id"]:
+            events.append(log_content_event(conn, "collection", naat["collection_id"], "updated"))
+
+    for e in events:
+        broadcaster.publish(e)
+
     return {"naat_id": naat_id, "status": "published"}
 
 
