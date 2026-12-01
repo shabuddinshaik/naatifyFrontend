@@ -1578,10 +1578,10 @@ def update_naat_source(
         if not source:
             raise HTTPException(status_code=404, detail="Source not found")
 
-        if source["status"] == "published":
+        if source["status"] == "published" and not data.text.strip():
             raise HTTPException(
-                status_code=409,
-                detail="Published source cannot be edited",
+                status_code=422,
+                detail="A published source cannot be saved empty.",
             )
 
         # Preserve the previous source text when its content changes.
@@ -1607,6 +1607,7 @@ def update_naat_source(
                     data.script_code.strip(),
                     data.source_format,
                     data.text,
+                    "published" if source["status"] == "published" else
                     "draft" if source["text"] != data.text else data.status,
                     now,
                     source_id,
@@ -1742,8 +1743,6 @@ def update_naat(naat_id: str, data: NaatUpdateRequest, admin=Depends(current_adm
         old = conn.execute("SELECT * FROM naats WHERE id = ?", (naat_id,)).fetchone()
         if not old:
             raise HTTPException(status_code=404, detail="Naat not found")
-        if old["status"] == "published":
-            raise HTTPException(status_code=409, detail="Unpublish the Naat before editing")
         book_name = data.book_name.strip()
         poet = data.poet.strip()
         if not poet or not book_name:
@@ -1788,6 +1787,11 @@ def update_naat(naat_id: str, data: NaatUpdateRequest, admin=Depends(current_adm
         ).fetchone()
 
         if source:
+            if source["status"] == "published" and not data.original_text.strip():
+                raise HTTPException(
+                    status_code=422,
+                    detail="A published source cannot be saved empty.",
+                )
             if source["text"] != data.original_text:
                 conn.execute(
                     """INSERT INTO naat_revisions
@@ -1803,6 +1807,7 @@ def update_naat(naat_id: str, data: NaatUpdateRequest, admin=Depends(current_adm
                    WHERE id=?""",
                 (source_language, script_code, data.source_format,
                  data.original_text,
+                 "published" if source["status"] == "published" else
                  "draft" if source["text"] != data.original_text else source["status"],
                  now, source["id"]),
             )
@@ -1820,7 +1825,7 @@ def update_naat(naat_id: str, data: NaatUpdateRequest, admin=Depends(current_adm
         conn.execute(
             """UPDATE naats SET title=?, poet=?, book_name=?, page_number=?,
                source_language=?, original_text=?, source_format=?,
-               status='draft', updated_at=? WHERE id=?""",
+               updated_at=? WHERE id=?""",
             (data.title.strip(), poet, book_name, page_number,
              data.source_language, data.original_text, data.source_format,
              now, naat_id),
@@ -1869,8 +1874,11 @@ def save_naat_version(naat_id: str, data: NaatVersionRequest, admin=Depends(curr
             (naat_id, data.language, data.format),
         ).fetchone()
         if existing:
-            if existing["status"] == "published":
-                raise HTTPException(status_code=409, detail="Published version cannot be edited")
+            if existing["status"] == "published" and not data.text.strip():
+                raise HTTPException(
+                    status_code=422,
+                    detail="A published language version cannot be saved empty.",
+                )
             conn.execute(
                 """INSERT INTO naat_revisions (naat_id, version_id, content, editor, created_at)
                    VALUES (?, ?, ?, ?, ?)""",
@@ -1882,7 +1890,9 @@ def save_naat_version(naat_id: str, data: NaatVersionRequest, admin=Depends(curr
                        script_code=?, source_id=?
                    WHERE id=?""",
                 (
-                    data.text, data.status, admin["username"], now,
+                    data.text,
+                    "published" if existing["status"] == "published" else data.status,
+                    admin["username"], now,
                     data.script_code or existing["script_code"],
                     data.source_id or existing["source_id"],
                     existing["id"],
@@ -1904,15 +1914,18 @@ def save_naat_version(naat_id: str, data: NaatVersionRequest, admin=Depends(curr
         conn.execute(
             """UPDATE naats
                SET status = CASE
-                   WHEN EXISTS (
+                   WHEN status = 'published' OR EXISTS (
                        SELECT 1 FROM naat_versions
+                       WHERE naat_id = ? AND status = 'published'
+                   ) OR EXISTS (
+                       SELECT 1 FROM naat_sources
                        WHERE naat_id = ? AND status = 'published'
                    ) THEN 'published'
                    ELSE 'draft'
                END,
                updated_at = ?
                WHERE id = ?""",
-            (naat_id, now, naat_id),
+            (naat_id, naat_id, now, naat_id),
         )
         row = conn.execute("SELECT * FROM naat_versions WHERE id=?", (version_id,)).fetchone()
     return dict(row)
@@ -2018,10 +2031,14 @@ def publish_naat(naat_id: str, admin=Depends(current_admin)):
         ).fetchall()
         if not naat["original_text"].strip():
             raise HTTPException(status_code=422, detail="Original lyrics are required")
-        if not versions or any(not v["text"].strip() or v["status"] != "approved" for v in versions):
+        if not versions or any(
+            not v["text"].strip() or len(v["text"].strip()) < 3
+            or v["status"] not in ("approved", "published")
+            for v in versions
+        ):
             raise HTTPException(
                 status_code=422,
-                detail="Every saved language version must contain text and be approved before publishing",
+                detail="Every saved language version must contain at least three characters and be approved before publishing",
             )
         conn.execute("UPDATE naats SET status='published', updated_at=? WHERE id=?", (now, naat_id))
         conn.execute(

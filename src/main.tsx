@@ -197,6 +197,7 @@ function App() {
   const [naatLibraryPage, setNaatLibraryPage] = useState(1);
   const [naatLibraryPageSize, setNaatLibraryPageSize] = useState(5);
   const [lyricsId, setLyricsId] = useState('');
+  const [lyricsStatus, setLyricsStatus] = useState('draft');
   const [lyricsTitle, setLyricsTitle] = useState('');
   const [lyricsPoet, setLyricsPoet] = useState('');
   const [lyricsBookName, setLyricsBookName] = useState('');
@@ -575,6 +576,7 @@ function App() {
 
   function startNewNaat() {
     setLyricsId('');
+    setLyricsStatus('draft');
     setLyricsTitle('');
     setLyricsPoet('');
     setLyricsBookName('');
@@ -665,6 +667,7 @@ function App() {
       const data = await api(`/naats/${encodeURIComponent(id)}`);
       const naat = data.naat || data;
       setLyricsId(naat.id);
+      setLyricsStatus(naat.status || 'draft');
       setLyricsTitle(naat.title || '');
       setLyricsPoet(naat.poet || '');
       setLyricsBookName(naat.book_name || '');
@@ -708,7 +711,7 @@ function App() {
     setLyricsBusy(true);
     setError('');
     try {
-      await api(`/naats/${encodeURIComponent(lyricsId)}`, {
+      const saved = await api(`/naats/${encodeURIComponent(lyricsId)}`, {
         method: 'PUT',
         body: JSON.stringify({
           title: lyricsTitle.trim(),
@@ -720,8 +723,11 @@ function App() {
           original_text: lyricsOriginalText
         })
       });
+      setLyricsStatus(saved.status || lyricsStatus);
       await loadNaats();
-      setNotice('Original lyrics saved.');
+      setNotice(saved.status === 'published'
+        ? 'Naat changes saved. This Naat remains published and the public API now shows the changes.'
+        : 'Original lyrics saved.');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not save original lyrics.');
     } finally {
@@ -782,6 +788,7 @@ function App() {
       if (current) selectLyricsSource(current.id);
 
       setNotice(
+        saved.status === 'published' ? 'Published source updated. Its published status is preserved and the public API reflects the change.' :
         status === 'approved' ? 'Source approved.' :
         status === 'reviewed' ? 'Source marked as reviewed.' :
         selectedSourceId ? 'Source saved as draft. Previous text is retained in revision history.' :
@@ -819,6 +826,7 @@ function App() {
         `/naats/${encodeURIComponent(lyricsId)}/sources/${encodeURIComponent(selectedSourceId)}/publish`,
         { method: 'POST' }
       );
+      setLyricsStatus('published');
 
       const result = await api(`/naats/${encodeURIComponent(lyricsId)}/sources`);
       const sources: NaatSource[] = result.sources || [];
@@ -967,13 +975,16 @@ function App() {
     setLyricsBusy(true);
     setError('');
     try {
-      await api(`/naats/${encodeURIComponent(lyricsId)}/versions`, {
+      const saved = await api(`/naats/${encodeURIComponent(lyricsId)}/versions`, {
         method: 'PUT',
         body: JSON.stringify({ language, format: 'transliteration', text, status })
       });
       const data = await api(`/naats/${encodeURIComponent(lyricsId)}`);
       setLyricsVersions(data.versions || []);
-      setNotice(`${language} saved as ${status}.`);
+      setLyricsStatus(data.status || lyricsStatus);
+      setNotice(saved.status === 'published'
+        ? `${language} updated. It remains published and the public API now shows the changes.`
+        : `${language} saved as ${status}.`);
     } catch (err) {
       setError(err instanceof Error ? err.message : `Could not save ${language}.`);
     } finally {
@@ -1003,15 +1014,18 @@ function App() {
 
   async function publishLyrics() {
     if (!lyricsId || !window.confirm('Publish this naat and its approved language versions?')) return;
+    const wasPublished = lyricsStatus === 'published';
     setLyricsBusy(true);
     setError('');
     try {
       await api(`/naats/${encodeURIComponent(lyricsId)}/publish`, { method: 'POST' });
       await openNaat(lyricsId);
       await loadNaats();
-      setNotice('Naat published.');
+      setNotice(wasPublished
+        ? 'Approved language version updates published. The Naat remains published.'
+        : 'Naat published.');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Publishing failed. Check that all versions are approved.');
+      setError(err instanceof Error ? err.message : 'Publishing failed. Check that every version has enough text and is approved.');
     } finally {
       setLyricsBusy(false);
     }
@@ -1032,6 +1046,9 @@ function App() {
   }
 
   function lyricsStudio() {
+    const hasApprovedPendingPublication = lyricsVersions.some(v => v.status === 'approved') &&
+      lyricsVersions.every(v => v.text.trim() && (v.status === 'approved' || v.status === 'published')) &&
+      !!lyricsOriginalText.trim();
     const filteredLibraryNaats = [...naats]
       .filter(n => [n.title, n.poet || '', n.book_name || '']
         .some(value => value.toLowerCase().includes(naatLibrarySearch.trim().toLowerCase())))
@@ -1065,9 +1082,9 @@ function App() {
           </div>
         </div>
         <p className="muted">
-          Create a naat from pasted lyrics, maintain editable language versions,
-          and review each version before publishing. Transliteration preserves the
-          words in another script; translation conveys the meaning in another language.
+          {lyricsStatus === 'published'
+            ? 'This Naat is published. Saving edits keeps it published; changes to published sources and versions appear in the public API immediately.'
+            : 'Create a naat from pasted lyrics, maintain editable language versions, and review each version before publishing. Transliteration preserves the words in another script; translation conveys the meaning in another language.'}
         </p>
 
         <div className="divider" />
@@ -1187,7 +1204,7 @@ function App() {
               disabled={lyricsBusy || !sourceText.trim()}
               onClick={() => saveLyricsSourceRecord('draft')}
             >
-              Save draft
+              {lyricsSources.find(item => item.id === selectedSourceId)?.status === 'published' ? 'Save published source' : 'Save draft'}
             </button>
             <button
               className="subtle-button"
@@ -1292,7 +1309,11 @@ function App() {
 
           <div className="transliteration-actions">
             <button className="subtle-button" disabled={lyricsBusy} onClick={validateLyrics}>Validate</button>
-            <button className="subtle-button" disabled={lyricsBusy} onClick={publishLyrics}>Publish naat</button>
+            {lyricsStatus === 'published'
+              ? hasApprovedPendingPublication
+                ? <button className="subtle-button" disabled={lyricsBusy} onClick={publishLyrics}>Publish approved version updates</button>
+                : <span className="status-pill approved"><span/>Published · edits are live</span>
+              : <button className="subtle-button" disabled={lyricsBusy} onClick={publishLyrics}>Publish naat</button>}
           </div>
           {lyricsIssues.length > 0 && <div className="alert" role="status">
             <strong>Validation results</strong>
