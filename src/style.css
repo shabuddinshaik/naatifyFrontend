@@ -626,6 +626,28 @@ input::placeholder { color: #a3aaa4; }
   font-weight: 400;
 }
 
+.collection-current-cover {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: #fffefa;
+}
+
+.collection-current-cover img {
+  width: 56px;
+  height: 56px;
+  flex: 0 0 auto;
+  border-radius: 6px;
+  object-fit: cover;
+}
+
+.collection-current-cover small {
+  line-height: 1.5;
+}
+
 .collection-form-actions {
   display: flex;
   flex-wrap: wrap;

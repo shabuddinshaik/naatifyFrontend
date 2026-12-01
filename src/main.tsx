@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import './style.css';
 
@@ -154,6 +154,7 @@ function App() {
   const [collectionAuthor, setCollectionAuthor] = useState('');
   const [collectionDescription, setCollectionDescription] = useState('');
   const [editingCollectionId, setEditingCollectionId] = useState('');
+  const collectionEditorRef = useRef<HTMLElement | null>(null);
   const [collectionCover, setCollectionCover] = useState<File | null>(null);
   const [collectionBusy, setCollectionBusy] = useState(false);
   const [duas, setDuas] = useState<Dua[]>([]);
@@ -1656,6 +1657,7 @@ function App() {
     setCollectionCover(null);
     setError('');
     setNotice('');
+    requestAnimationFrame(() => collectionEditorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' }));
   }
 
   async function saveCollection(event: FormEvent) {
@@ -1767,13 +1769,14 @@ function App() {
   }
 
   function collectionsWorkspace() {
+    const editingCollection = collections.find((item) => item.id === editingCollectionId);
     const sortedNaats = [...naats].sort((a, b) =>
       a.title.localeCompare(b.title)
     );
 
     return (
       <div className="collections-page">
-        <section className="panel collection-editor">
+        <section className="panel collection-editor" ref={collectionEditorRef}>
           <div className="panel-heading">
             <div>
               <span className="eyebrow">COLLECTION MANAGEMENT</span>
@@ -1798,6 +1801,11 @@ function App() {
                 placeholder="A short introduction to this collection" maxLength={2000} rows={3} />
             </label>
             <label className="collection-cover-input">Cover image
+              {editingCollection?.cover_image && <div className="collection-current-cover">
+                <img src={`/api/v1/public/collections/${encodeURIComponent(editingCollection.id)}/cover`}
+                  alt={`${editingCollection.title} current cover`} />
+                <small>Current cover. Choose a new image to replace it, or leave empty to keep it.</small>
+              </div>}
               <input type="file" accept="image/jpeg,image/png,image/webp"
                 onChange={(e) => setCollectionCover(e.target.files?.[0] || null)} />
               <small>JPEG, PNG or WebP. Maximum 5 MB.</small>
