@@ -14,6 +14,8 @@ type Book = {
 
 type User = { username: string };
 
+type Dua = { id: string; title: string; arabic_text: string; urdu_translation: string; roman_urdu: string; english_translation: string; category: string; source_reference: string; status: 'draft' | 'published'; created_at: string; updated_at: string };
+
 type NaatVersion = {
   id?: string;
   language: string;
@@ -136,6 +138,7 @@ function Icon({ name, size = 20 }: { name: string; size?: number }) {
 
 const navItems = [
   { id: 'lyrics', label: 'Naat Library', icon: 'poetry' },
+  { id: 'duas', label: 'Dua Library', icon: 'poetry' },
   { id: 'collections', label: 'Collections', icon: 'book' },
   { id: 'books', label: 'Book Library', icon: 'book' },
 ];
@@ -153,6 +156,21 @@ function App() {
   const [editingCollectionId, setEditingCollectionId] = useState('');
   const [collectionCover, setCollectionCover] = useState<File | null>(null);
   const [collectionBusy, setCollectionBusy] = useState(false);
+  const [duas, setDuas] = useState<Dua[]>([]);
+  const [duaId, setDuaId] = useState('');
+  const [duaTitle, setDuaTitle] = useState('');
+  const [duaArabic, setDuaArabic] = useState('');
+  const [duaUrdu, setDuaUrdu] = useState('');
+  const [duaRoman, setDuaRoman] = useState('');
+  const [duaEnglish, setDuaEnglish] = useState('');
+  const [duaCategory, setDuaCategory] = useState('');
+  const [duaReference, setDuaReference] = useState('');
+  const [duaSearch, setDuaSearch] = useState('');
+  const [duaCategoryFilter, setDuaCategoryFilter] = useState('');
+  const [duaBusy, setDuaBusy] = useState(false);
+  const [publicDuas, setPublicDuas] = useState<Dua[]>([]);
+  const [showPublicDuas, setShowPublicDuas] = useState(false);
+  const [publicDuaSearch, setPublicDuaSearch] = useState('');
   const [page, setPage] = useState('lyrics');
   const [mobileMenu, setMobileMenu] = useState(false);
   const [title, setTitle] = useState('');
@@ -208,6 +226,16 @@ function App() {
     setCollections(data.collections || []);
   }
 
+  async function loadDuas() {
+    const data = await api('/duas');
+    setDuas(data.duas || []);
+  }
+
+  async function loadPublicDuas(search = '') {
+    const data = await api(`/public/duas${search ? `?search=${encodeURIComponent(search)}` : ''}`);
+    setPublicDuas(data.duas || []);
+  }
+
   useEffect(() => {
     api('/auth/me')
       .then((data) => setUser(data))
@@ -219,8 +247,54 @@ function App() {
     if (user) {
       loadBooks().catch((err) => setError(err.message));
       loadCollections().catch((err) => setError(err.message));
+      loadDuas().catch((err) => setError(err.message));
     }
   }, [user]);
+
+  function resetDuaForm() {
+    setDuaId(''); setDuaTitle(''); setDuaArabic(''); setDuaUrdu('');
+    setDuaRoman(''); setDuaEnglish(''); setDuaCategory(''); setDuaReference('');
+  }
+
+  function editDua(dua: Dua) {
+    setDuaId(dua.id); setDuaTitle(dua.title); setDuaArabic(dua.arabic_text);
+    setDuaUrdu(dua.urdu_translation); setDuaRoman(dua.roman_urdu);
+    setDuaEnglish(dua.english_translation); setDuaCategory(dua.category);
+    setDuaReference(dua.source_reference); setError(''); setNotice('');
+  }
+
+  async function saveDua(event: FormEvent) {
+    event.preventDefault();
+    setDuaBusy(true); setError(''); setNotice('');
+    const payload = { title: duaTitle, arabic_text: duaArabic, urdu_translation: duaUrdu,
+      roman_urdu: duaRoman, english_translation: duaEnglish, category: duaCategory,
+      source_reference: duaReference, status: 'draft' };
+    try {
+      const saved: Dua = duaId
+        ? await api(`/duas/${encodeURIComponent(duaId)}`, { method: 'PUT', body: JSON.stringify(payload) })
+        : await api('/duas', { method: 'POST', body: JSON.stringify(payload) });
+      await loadDuas(); resetDuaForm();
+      setNotice(saved.status === 'published' ? 'Published Dua updated. The public version now reflects these changes.' : 'Dua saved as draft.');
+    } catch (err) { setError(err instanceof Error ? err.message : 'Could not save Dua.'); }
+    finally { setDuaBusy(false); }
+  }
+
+  async function setDuaPublication(dua: Dua) {
+    setDuaBusy(true); setError(''); setNotice('');
+    try {
+      await api(`/duas/${encodeURIComponent(dua.id)}/${dua.status === 'published' ? 'unpublish' : 'publish'}`, { method: 'POST' });
+      await loadDuas(); setNotice(dua.status === 'published' ? 'Dua unpublished.' : 'Dua published.');
+    } catch (err) { setError(err instanceof Error ? err.message : 'Could not update publication status.'); }
+    finally { setDuaBusy(false); }
+  }
+
+  async function deleteDua(dua: Dua) {
+    if (!window.confirm(`Delete “${dua.title}”? This cannot be undone.`)) return;
+    setDuaBusy(true);
+    try { await api(`/duas/${encodeURIComponent(dua.id)}`, { method: 'DELETE' }); await loadDuas(); if (duaId === dua.id) resetDuaForm(); setNotice('Dua deleted.'); }
+    catch (err) { setError(err instanceof Error ? err.message : 'Could not delete Dua.'); }
+    finally { setDuaBusy(false); }
+  }
 
   async function login(event: FormEvent) {
     event.preventDefault();
@@ -1504,6 +1578,15 @@ function App() {
               <button className="primary-button full-button" disabled={busy}>{busy ? 'Signing in…' : 'Sign in securely'} <span>→</span></button>
             </form>
             <p className="login-security">Protected admin access · Your library stays private</p>
+            <button className="text-button public-dua-toggle" type="button" onClick={async () => {
+              setShowPublicDuas((shown) => !shown);
+              if (!showPublicDuas) { try { await loadPublicDuas(); } catch (err) { setError(err instanceof Error ? err.message : 'Could not load published Duas.'); } }
+            }}>{showPublicDuas ? 'Hide published Duas' : 'Browse published Duas'} <span>→</span></button>
+            {showPublicDuas && <section className="public-dua-panel">
+              <label>Search published Duas<input value={publicDuaSearch} onChange={(e) => setPublicDuaSearch(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); loadPublicDuas(publicDuaSearch).catch(() => setError('Could not search published Duas.')); } }} /></label>
+              <button className="subtle-button" type="button" onClick={() => loadPublicDuas(publicDuaSearch).catch(() => setError('Could not search published Duas.'))}>Search</button>
+              {publicDuas.length === 0 ? <p className="muted">No published Duas found.</p> : publicDuas.map((dua) => <article key={dua.id} className="public-dua-item"><strong>{dua.title}</strong><small>{dua.category}</small><p className="dua-arabic" dir="rtl">{dua.arabic_text}</p>{dua.urdu_translation && <p dir="rtl">{dua.urdu_translation}</p>}{dua.roman_urdu && <p>{dua.roman_urdu}</p>}{dua.english_translation && <p>{dua.english_translation}</p>}{dua.source_reference && <small>Reference: {dua.source_reference}</small>}</article>)}
+            </section>}
           </div>
         </section>
       </main>
@@ -1607,6 +1690,61 @@ function App() {
     }
   }
 
+  async function removeCollection(collection: Collection) {
+    if (!window.confirm(`Remove “${collection.title}”? Its Naats will remain and become unassigned.`)) return;
+    setCollectionBusy(true); setError(''); setNotice('');
+    try {
+      await api(`/collections/${encodeURIComponent(collection.id)}`, { method: 'DELETE' });
+      await Promise.all([loadCollections(), loadNaats()]);
+      if (editingCollectionId === collection.id) resetCollectionForm();
+      setNotice('Collection removed. Its Naats remain in your library.');
+    } catch (err) { setError(err instanceof Error ? err.message : 'Could not remove collection.'); }
+    finally { setCollectionBusy(false); }
+  }
+
+  function duasWorkspace() {
+    const categories = [...new Set(duas.map((dua) => dua.category))].sort((a, b) => a.localeCompare(b));
+    const selectedDua = duas.find((item) => item.id === duaId);
+    const filtered = duas.filter((dua) => (!duaCategoryFilter || dua.category === duaCategoryFilter) &&
+      [dua.title, dua.category, dua.arabic_text, dua.urdu_translation, dua.roman_urdu, dua.english_translation]
+        .some((value) => value.toLocaleLowerCase().includes(duaSearch.trim().toLocaleLowerCase())));
+    return <div className="dua-workspace">
+      <section className="panel">
+        <div className="panel-heading"><div><span className="eyebrow">DUA MANAGEMENT</span><h2>{selectedDua ? selectedDua.status === 'published' ? 'Edit published Dua' : 'Edit draft Dua' : 'Add a Dua'}</h2></div>
+          <button className="subtle-button" type="button" onClick={() => loadDuas().catch((err) => setError(err.message))}><Icon name="refresh" size={16}/> Refresh</button>
+        </div>
+        <p className="muted">{selectedDua?.status === 'published'
+          ? 'You are editing a published Dua. Saving changes updates the public version immediately.'
+          : 'Add verified text and references supplied by your editorial team. Translation fields are optional.'}</p>
+        <form className="dua-form" onSubmit={saveDua}>
+          <label>Title <span className="required">*</span><input required maxLength={200} value={duaTitle} onChange={(e) => setDuaTitle(e.target.value)} /></label>
+          <label>Category <span className="required">*</span><input required maxLength={100} value={duaCategory} onChange={(e) => setDuaCategory(e.target.value)} placeholder="Morning, travel, ..." /></label>
+          <label className="dua-wide">Arabic text <span className="required">*</span><textarea required maxLength={50000} rows={4} dir="rtl" value={duaArabic} onChange={(e) => setDuaArabic(e.target.value)} /></label>
+          <label>Urdu translation<textarea maxLength={50000} rows={4} dir="rtl" value={duaUrdu} onChange={(e) => setDuaUrdu(e.target.value)} /></label>
+          <label>Roman Urdu transliteration<textarea maxLength={50000} rows={4} value={duaRoman} onChange={(e) => setDuaRoman(e.target.value)} /></label>
+          <label>English translation<textarea maxLength={50000} rows={4} value={duaEnglish} onChange={(e) => setDuaEnglish(e.target.value)} /></label>
+          <label>Source or reference (optional)<input maxLength={500} value={duaReference} onChange={(e) => setDuaReference(e.target.value)} placeholder="Enter a verified reference" /></label>
+          <div className="dua-actions"><button className="primary-button" disabled={duaBusy}>{duaBusy ? 'Saving…' : duaId
+            ? selectedDua?.status === 'published' ? 'Update published Dua' : 'Update draft'
+            : 'Save draft'}</button>
+            {duaId && <button className="subtle-button" type="button" onClick={resetDuaForm}>Cancel editing</button>}</div>
+        </form>
+      </section>
+      <section className="panel">
+        <div className="panel-heading"><div><span className="eyebrow">SAVED CONTENT</span><h2>Duas ({filtered.length})</h2></div></div>
+        <div className="dua-filters"><input aria-label="Search Duas" placeholder="Search title, category or any text / translation" value={duaSearch} onChange={(e) => setDuaSearch(e.target.value)} />
+          <select aria-label="Filter by category" value={duaCategoryFilter} onChange={(e) => setDuaCategoryFilter(e.target.value)}><option value="">All categories</option>{categories.map((category) => <option key={category}>{category}</option>)}</select></div>
+        {!filtered.length ? <div className="empty-state"><h3>No matching Duas</h3><p>Save a draft or adjust the search filters.</p></div> : <div className="dua-list">{filtered.map((dua) => <article className="dua-card" key={dua.id}>
+          <div className="dua-card-heading"><div><h3>{dua.title}</h3><span className={`status-pill ${dua.status === 'published' ? 'approved' : ''}`}><span/>{dua.status}</span></div><small>{dua.category}</small></div>
+          <p className="dua-arabic" dir="rtl">{dua.arabic_text}</p>
+          {dua.urdu_translation && <p dir="rtl">{dua.urdu_translation}</p>}{dua.roman_urdu && <p>{dua.roman_urdu}</p>}{dua.english_translation && <p>{dua.english_translation}</p>}
+          {dua.source_reference && <small className="muted">Reference: {dua.source_reference}</small>}
+          <div className="dua-actions"><button className="subtle-button" onClick={() => editDua(dua)}>Edit</button><button className="subtle-button" disabled={duaBusy} onClick={() => setDuaPublication(dua)}>{dua.status === 'published' ? 'Unpublish' : 'Publish'}</button><button className="danger-button" disabled={duaBusy} onClick={() => deleteDua(dua)}>Delete</button></div>
+        </article>)}</div>}
+      </section>
+    </div>;
+  }
+
   function collectionsWorkspace() {
     const sortedNaats = [...naats].sort((a, b) =>
       a.title.localeCompare(b.title)
@@ -1693,6 +1831,8 @@ function App() {
                       <span>{collection.naat_count} Naats</span>
                       <button className="subtle-button" type="button"
                         onClick={() => editCollection(collection)}>Edit</button>
+                      <button className="danger-button" type="button" disabled={collectionBusy}
+                        onClick={() => removeCollection(collection)}>Remove</button>
                     </div>
                   </div>
                 </article>
@@ -1751,6 +1891,7 @@ function App() {
     dashboard: { title: 'Your library, at a glance.', subtitle: 'Welcome back. Here is the latest from your collection.' },
     books: { title: 'Book library', subtitle: 'Manage your source books and scanned manuscripts.' },
     collections: { title: 'Naat Collections', subtitle: 'Organise Naats into curated collections, add cover images and manage assignments.' },
+    duas: { title: 'Dua Library', subtitle: 'Manage verified Duas and browse published content.' },
     poetry: { title: 'Poetry collection', subtitle: 'Individual Naats and Salaams will appear here after extraction.' },
     translations: { title: 'Translations', subtitle: 'Prepare multilingual editions for careful review.' },
     review: { title: 'Review queue', subtitle: 'Check extracted text and translations before publication.' },
@@ -1771,6 +1912,7 @@ function App() {
             loadNaats().catch((err) => setError(err.message));
             loadCollections().catch((err) => setError(err.message));
           }
+          if (item.id === 'duas') loadDuas().catch((err) => setError(err.message));
         }}>
         <Icon name={item.icon}/><span>{item.label}</span>
         {item.id === 'books' && <span className="nav-count">{books.length}</span>}
@@ -1950,6 +2092,7 @@ function App() {
 
           {page === 'books' && <div className="books-page-grid">{uploadCard()}{bookList(false)}</div>}
           {page === 'collections' && collectionsWorkspace()}
+          {page === 'duas' && duasWorkspace()}
           {page === 'poetry' && comingSoon('Poetry collection', 'A structured collection of individual Naats and Salaams, extracted from your source books and ready for editing.', 'poetry')}
           {page === 'translations' && transliterationWorkspace()}
           {page === 'lyrics' && lyricsStudio()}

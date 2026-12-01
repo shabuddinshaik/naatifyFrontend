@@ -215,6 +215,24 @@ def initialize_db():
             )
         """)
 
+        # Dua content is additive and independent from Naat records.
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS duas (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                arabic_text TEXT NOT NULL,
+                urdu_translation TEXT NOT NULL DEFAULT '',
+                roman_urdu TEXT NOT NULL DEFAULT '',
+                english_translation TEXT NOT NULL DEFAULT '',
+                category TEXT NOT NULL,
+                source_reference TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'draft' CHECK(status IN ('draft', 'published')),
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+        """)
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_duas_status_category ON duas(status, category)")
+
         # Optional collection relationship; preserve legacy book_name.
         naat_columns = {
             row["name"]
@@ -614,6 +632,17 @@ class CollectionAssignmentRequest(BaseModel):
     collection_id: str | None = None
 
 
+class DuaRequest(BaseModel):
+    title: str = Field(min_length=1, max_length=200)
+    arabic_text: str = Field(min_length=1, max_length=50000)
+    urdu_translation: str = Field(default="", max_length=50000)
+    roman_urdu: str = Field(default="", max_length=50000)
+    english_translation: str = Field(default="", max_length=50000)
+    category: str = Field(min_length=1, max_length=100)
+    source_reference: str = Field(default="", max_length=500)
+    status: str = Field(default="draft", pattern="^(draft|published)$")
+
+
 class NaatVersionRequest(BaseModel):
     language: str = Field(min_length=1, max_length=50)
     format: str = Field(pattern="^(transliteration|translation)$")
@@ -636,6 +665,135 @@ class NaatSourceRequest(BaseModel):
 
 def naat_row(row):
     return dict(row) if row else None
+
+
+def _dua_payload(data: DuaRequest):
+    payload = data.model_dump()
+    for field in ("title", "arabic_text", "urdu_translation", "roman_urdu", "english_translation", "category", "source_reference"):
+        payload[field] = payload[field].strip()
+    if not payload["title"] or not payload["arabic_text"] or not payload["category"]:
+        raise HTTPException(status_code=422, detail="Title, Arabic text and category are required.")
+    return payload
+
+
+@app.post("/api/v1/duas", status_code=201)
+def create_dua(data: DuaRequest, admin=Depends(current_admin)):
+    item = _dua_payload(data)
+    now = datetime.now(timezone.utc).isoformat()
+    dua_id = str(uuid.uuid4())
+    with connect_db() as conn:
+        conn.execute("""INSERT INTO duas
+            (id, title, arabic_text, urdu_translation, roman_urdu, english_translation,
+             category, source_reference, status, created_at, updated_at)
+            VALUES (:id, :title, :arabic_text, :urdu_translation, :roman_urdu,
+             :english_translation, :category, :source_reference, :status, :created_at, :updated_at)""",
+            {**item, "id": dua_id, "created_at": now, "updated_at": now})
+        row = conn.execute("SELECT * FROM duas WHERE id = ?", (dua_id,)).fetchone()
+    return dict(row)
+
+
+@app.get("/api/v1/duas")
+def list_duas(category: str | None = None, search: str | None = None, admin=Depends(current_admin)):
+    clauses, params = [], []
+    if category and category.strip():
+        clauses.append("category = ?"); params.append(category.strip())
+    if search and search.strip():
+        clauses.append("(title LIKE ? OR category LIKE ? OR arabic_text LIKE ? OR urdu_translation LIKE ? OR roman_urdu LIKE ? OR english_translation LIKE ?)")
+        term = f"%{search.strip()}%"; params.extend([term] * 6)
+    query = "SELECT * FROM duas" + (" WHERE " + " AND ".join(clauses) if clauses else "") + " ORDER BY updated_at DESC"
+    with connect_db() as conn:
+        rows = conn.execute(query, params).fetchall()
+    return {"duas": [dict(row) for row in rows]}
+
+
+@app.get("/api/v1/duas/{dua_id}")
+def get_dua(dua_id: str, admin=Depends(current_admin)):
+    with connect_db() as conn:
+        row = conn.execute("SELECT * FROM duas WHERE id = ?", (dua_id,)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Dua not found.")
+    return dict(row)
+
+
+@app.put("/api/v1/duas/{dua_id}")
+def update_dua(dua_id: str, data: DuaRequest, admin=Depends(current_admin)):
+    item = _dua_payload(data); now = datetime.now(timezone.utc).isoformat()
+    with connect_db() as conn:
+        changed = conn.execute("""UPDATE duas SET title=:title, arabic_text=:arabic_text,
+            urdu_translation=:urdu_translation, roman_urdu=:roman_urdu,
+            english_translation=:english_translation, category=:category,
+            source_reference=:source_reference, updated_at=:updated_at
+            WHERE id=:id""", {**item, "id": dua_id, "updated_at": now}).rowcount
+        if not changed:
+            raise HTTPException(status_code=404, detail="Dua not found.")
+        row = conn.execute("SELECT * FROM duas WHERE id = ?", (dua_id,)).fetchone()
+    return dict(row)
+
+
+@app.post("/api/v1/duas/{dua_id}/publish")
+def publish_dua(dua_id: str, admin=Depends(current_admin)):
+    with connect_db() as conn:
+        changed = conn.execute("UPDATE duas SET status='published', updated_at=? WHERE id=?",
+            (datetime.now(timezone.utc).isoformat(), dua_id)).rowcount
+    if not changed:
+        raise HTTPException(status_code=404, detail="Dua not found.")
+    return {"id": dua_id, "status": "published"}
+
+
+@app.post("/api/v1/duas/{dua_id}/unpublish")
+def unpublish_dua(dua_id: str, admin=Depends(current_admin)):
+    with connect_db() as conn:
+        changed = conn.execute("UPDATE duas SET status='draft', updated_at=? WHERE id=?",
+            (datetime.now(timezone.utc).isoformat(), dua_id)).rowcount
+    if not changed:
+        raise HTTPException(status_code=404, detail="Dua not found.")
+    return {"id": dua_id, "status": "draft"}
+
+
+@app.delete("/api/v1/duas/{dua_id}")
+def delete_dua(dua_id: str, admin=Depends(current_admin)):
+    with connect_db() as conn:
+        changed = conn.execute("DELETE FROM duas WHERE id=?", (dua_id,)).rowcount
+    if not changed:
+        raise HTTPException(status_code=404, detail="Dua not found.")
+    return {"deleted": True, "id": dua_id}
+
+
+@app.get("/api/v1/public/duas")
+def public_list_duas(category: str | None = None, search: str | None = None):
+    clauses, params = ["status='published'"], []
+    if category and category.strip():
+        clauses.append("category = ?"); params.append(category.strip())
+    if search and search.strip():
+        term = f"%{search.strip()}%"
+        clauses.append("(title LIKE ? OR arabic_text LIKE ? OR urdu_translation LIKE ? OR roman_urdu LIKE ? OR english_translation LIKE ? OR category LIKE ?)")
+        params.extend([term] * 6)
+    with connect_db() as conn:
+        rows = conn.execute("SELECT id, title, arabic_text, urdu_translation, roman_urdu, english_translation, category, source_reference, created_at, updated_at FROM duas WHERE " + " AND ".join(clauses) + " ORDER BY category COLLATE NOCASE, title COLLATE NOCASE", params).fetchall()
+    return {"duas": [dict(row) for row in rows]}
+
+
+@app.get("/api/v1/public/duas/{dua_id}")
+def public_get_dua(dua_id: str):
+    with connect_db() as conn:
+        row = conn.execute("""SELECT id, title, arabic_text, urdu_translation,
+            roman_urdu, english_translation, category, source_reference,
+            created_at, updated_at FROM duas WHERE id=? AND status='published'""",
+            (dua_id,)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Dua not found.")
+    return dict(row)
+
+
+@app.delete("/api/v1/collections/{collection_id}")
+def delete_collection(collection_id: str, admin=Depends(current_admin)):
+    with connect_db() as conn:
+        exists = conn.execute("SELECT id FROM naat_collections WHERE id=?", (collection_id,)).fetchone()
+        if not exists:
+            raise HTTPException(status_code=404, detail="Collection not found.")
+        conn.execute("UPDATE naats SET collection_id=NULL WHERE collection_id=?", (collection_id,))
+        conn.execute("DELETE FROM naat_collections WHERE id=?", (collection_id,))
+    return {"deleted": True, "id": collection_id}
 
 
 @app.post("/api/v1/collections", status_code=201)
